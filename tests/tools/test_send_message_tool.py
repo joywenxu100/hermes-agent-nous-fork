@@ -1313,6 +1313,40 @@ class TestEditToPlatform:
         assert result["platform"] == "wecom"
         assert result["action"] == "edit"
 
+    def test_adapter_without_edit_message_returns_unsupported(self, monkeypatch):
+        class _Adapter:
+            SUPPORTS_MESSAGE_EDITING = True
+
+            def __init__(self, pconfig):
+                self.pconfig = pconfig
+
+            async def connect(self):
+                return True
+
+            async def disconnect(self):
+                return None
+
+        monkeypatch.setitem(
+            sys.modules,
+            "gateway.platforms.telegram",
+            SimpleNamespace(TelegramAdapter=_Adapter),
+        )
+
+        result = asyncio.run(
+            _edit_to_platform(
+                Platform.TELEGRAM,
+                SimpleNamespace(enabled=True, extra={}),
+                "chat-1",
+                "msg-1",
+                "updated",
+            )
+        )
+
+        assert result["success"] is False
+        assert result["unsupported"] is True
+        assert result["platform"] == "telegram"
+        assert result["action"] == "edit"
+
     def test_feishu_edit_uses_adapter_and_preserves_message_id(self, monkeypatch):
         class _Adapter:
             SUPPORTS_MESSAGE_EDITING = True

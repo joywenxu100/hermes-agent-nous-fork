@@ -724,6 +724,8 @@ async def _edit_to_platform(platform, pconfig, chat_id, message_id, message, thr
         return _unsupported_edit(platform)
     if getattr(adapter_cls, "SUPPORTS_MESSAGE_EDITING", True) is False:
         return _unsupported_edit(platform)
+    if not hasattr(adapter_cls, "edit_message"):
+        return _unsupported_edit(platform)
 
     try:
         adapter = adapter_cls(pconfig)
@@ -2081,6 +2083,8 @@ async def _edit_feishu(pconfig, chat_id, message_id, message):
     try:
         adapter = FeishuAdapter(pconfig)
         if getattr(adapter, "SUPPORTS_MESSAGE_EDITING", True) is False:
+            return _unsupported_edit(getattr(adapter, "platform", "feishu"))
+        if not hasattr(adapter, "edit_message"):
             return _unsupported_edit(getattr(adapter, "platform", "feishu"))
         domain_name = getattr(adapter, "_domain_name", "feishu")
         domain = FEISHU_DOMAIN if domain_name != "lark" else LARK_DOMAIN
