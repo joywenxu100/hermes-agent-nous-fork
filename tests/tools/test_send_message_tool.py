@@ -1348,6 +1348,8 @@ class TestEditToPlatform:
         assert result["action"] == "edit"
 
     def test_feishu_edit_uses_adapter_and_preserves_message_id(self, monkeypatch):
+        instances = []
+
         class _Adapter:
             SUPPORTS_MESSAGE_EDITING = True
 
@@ -1355,6 +1357,16 @@ class TestEditToPlatform:
                 self.pconfig = pconfig
                 self._domain_name = "feishu"
                 self._client = None
+                self.connected = False
+                self.disconnected = False
+                instances.append(self)
+
+            async def connect(self):
+                self.connected = True
+                return True
+
+            async def disconnect(self):
+                self.disconnected = True
 
             def _build_lark_client(self, domain):
                 return SimpleNamespace(domain=domain)
@@ -1387,6 +1399,50 @@ class TestEditToPlatform:
             "chat_id": "oc_chat",
             "message_id": "om_msg",
         }
+        assert instances[0].connected is True
+        assert instances[0].disconnected is True
+
+    def test_adapter_edit_passes_thread_id_when_supported(self, monkeypatch):
+        calls = []
+
+        class _Adapter:
+            SUPPORTS_MESSAGE_EDITING = True
+
+            def __init__(self, pconfig):
+                self.pconfig = pconfig
+
+            async def connect(self):
+                return True
+
+            async def disconnect(self):
+                calls.append(("disconnect",))
+
+            async def edit_message(self, chat_id, message_id, content, thread_id=None):
+                calls.append((chat_id, message_id, content, thread_id))
+                return SimpleNamespace(success=True, message_id=message_id)
+
+        monkeypatch.setitem(
+            sys.modules,
+            "gateway.platforms.discord",
+            SimpleNamespace(DiscordAdapter=_Adapter),
+        )
+
+        result = asyncio.run(
+            _edit_to_platform(
+                Platform.DISCORD,
+                SimpleNamespace(enabled=True, extra={}),
+                "chat-1",
+                "msg-1",
+                "updated",
+                thread_id="thread-1",
+            )
+        )
+
+        assert result["success"] is True
+        assert calls == [
+            ("chat-1", "msg-1", "updated", "thread-1"),
+            ("disconnect",),
+        ]
 
 
 # ---------------------------------------------------------------------------

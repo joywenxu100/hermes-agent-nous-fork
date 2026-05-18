@@ -6,6 +6,7 @@ human-friendly channel names to IDs. Works in both CLI and gateway contexts.
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -685,7 +686,7 @@ async def _edit_to_platform(platform, pconfig, chat_id, message_id, message, thr
     from gateway.config import Platform
 
     if platform == Platform.FEISHU:
-        return await _edit_feishu(pconfig, chat_id, message_id, message)
+        return await _edit_feishu(pconfig, chat_id, message_id, message, thread_id=thread_id)
 
     adapter_classes = {}
     try:
@@ -733,10 +734,18 @@ async def _edit_to_platform(platform, pconfig, chat_id, message_id, message, thr
         if not connected:
             return _error(f"{platform.value} connect failed")
         try:
-            result = await adapter.edit_message(chat_id, message_id, message)
+            edit_kwargs = {}
+            try:
+                params = inspect.signature(adapter.edit_message).parameters
+                if "thread_id" in params:
+                    edit_kwargs["thread_id"] = thread_id
+            except (TypeError, ValueError):
+                pass
+            result = await adapter.edit_message(chat_id, message_id, message, **edit_kwargs)
             return _adapter_edit_result(platform, chat_id, result)
         finally:
-            await adapter.disconnect()
+            if hasattr(adapter, "disconnect"):
+                await adapter.disconnect()
     except Exception as e:
         return _error(f"{platform.value} edit failed: {e}")
 
@@ -2070,7 +2079,7 @@ async def _send_feishu(pconfig, chat_id, message, media_files=None, thread_id=No
         return _error(f"Feishu send failed: {e}")
 
 
-async def _edit_feishu(pconfig, chat_id, message_id, message):
+async def _edit_feishu(pconfig, chat_id, message_id, message, thread_id=None):
     """Edit a Feishu/Lark message using the adapter's update pipeline."""
     try:
         from gateway.platforms.feishu import FeishuAdapter, FEISHU_AVAILABLE
@@ -2086,12 +2095,26 @@ async def _edit_feishu(pconfig, chat_id, message_id, message):
             return _unsupported_edit(getattr(adapter, "platform", "feishu"))
         if not hasattr(adapter, "edit_message"):
             return _unsupported_edit(getattr(adapter, "platform", "feishu"))
-        domain_name = getattr(adapter, "_domain_name", "feishu")
-        domain = FEISHU_DOMAIN if domain_name != "lark" else LARK_DOMAIN
-        adapter._client = adapter._build_lark_client(domain)
-
-        result = await adapter.edit_message(chat_id, message_id, message)
-        return _adapter_edit_result(getattr(adapter, "platform", "feishu"), chat_id, result)
+        connected = await adapter.connect()
+        if not connected:
+            return _error("feishu connect failed")
+        try:
+            if getattr(adapter, "_client", None) is None and hasattr(adapter, "_build_lark_client"):
+                domain_name = getattr(adapter, "_domain_name", "feishu")
+                domain = FEISHU_DOMAIN if domain_name != "lark" else LARK_DOMAIN
+                adapter._client = adapter._build_lark_client(domain)
+            edit_kwargs = {}
+            try:
+                params = inspect.signature(adapter.edit_message).parameters
+                if "thread_id" in params:
+                    edit_kwargs["thread_id"] = thread_id
+            except (TypeError, ValueError):
+                pass
+            result = await adapter.edit_message(chat_id, message_id, message, **edit_kwargs)
+            return _adapter_edit_result(getattr(adapter, "platform", "feishu"), chat_id, result)
+        finally:
+            if hasattr(adapter, "disconnect"):
+                await adapter.disconnect()
     except Exception as e:
         return _error(f"Feishu edit failed: {e}")
 
