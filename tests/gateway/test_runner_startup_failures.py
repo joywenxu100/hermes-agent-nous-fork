@@ -1,10 +1,13 @@
+import asyncio
+import logging
+
 import pytest
 from unittest.mock import AsyncMock
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.run import GatewayRunner
-from gateway.status import read_runtime_status
+from gateway.status import read_runtime_status, write_runtime_status
 
 
 class _RetryableFailureAdapter(BasePlatformAdapter):
@@ -117,6 +120,99 @@ async def test_runner_allows_cron_only_mode_when_no_platforms_are_enabled(monkey
 
 
 @pytest.mark.asyncio
+async def test_runner_start_schedules_runtime_status_heartbeat(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(enabled=False, token="***")
+        },
+        sessions_dir=tmp_path / "sessions",
+    )
+    runner = GatewayRunner(config)
+    heartbeat_started = asyncio.Event()
+
+    async def fake_heartbeat(interval=60.0):
+        heartbeat_started.set()
+
+    monkeypatch.setattr(runner, "_runtime_status_heartbeat_watcher", fake_heartbeat)
+
+    ok = await runner.start()
+
+    assert ok is True
+    await asyncio.wait_for(heartbeat_started.wait(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_heartbeat_refreshes_while_running(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    calls = []
+
+    def fake_write_runtime_status(**kwargs):
+        calls.append(kwargs)
+        if len(calls) >= 2:
+            runner._running = False
+
+    async def fast_sleep(delay):
+        assert delay == 1.0
+
+    monkeypatch.setattr("gateway.status.write_runtime_status", fake_write_runtime_status)
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    runner._running = True
+
+    await runner._runtime_status_heartbeat_watcher(interval=0)
+
+    assert calls == [
+        {"restart_requested": False, "active_agents": 0},
+        {"restart_requested": False, "active_agents": 0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_heartbeat_preserves_gateway_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    write_runtime_status(gateway_state="running")
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+
+    def running_agent_count_once():
+        runner._running = False
+        return 0
+
+    async def fast_sleep(delay):
+        assert delay == 1.0
+
+    monkeypatch.setattr(runner, "_running_agent_count", running_agent_count_once)
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    runner._running = True
+
+    await runner._runtime_status_heartbeat_watcher(interval=0)
+
+    assert read_runtime_status()["gateway_state"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_heartbeat_write_failure_logs_warning(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+
+    async def fast_sleep(delay):
+        return None
+
+    def fail_write_runtime_status(**kwargs):
+        runner._running = False
+        raise OSError("disk full")
+
+    monkeypatch.setattr("gateway.status.write_runtime_status", fail_write_runtime_status)
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    runner._running = True
+
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        await runner._runtime_status_heartbeat_watcher(interval=60)
+
+    assert "Runtime status heartbeat failed: disk full" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_runner_records_connected_platform_state_on_success(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     config = GatewayConfig(
@@ -207,8 +303,8 @@ async def test_start_gateway_replace_force_uses_terminate_pid(monkeypatch, tmp_p
         lambda **kwargs: 0,
     )
     monkeypatch.setattr("gateway.status.terminate_pid", lambda pid, force=False: calls.append((pid, force)))
+    monkeypatch.setattr("gateway.status._process_exists", lambda pid: True)
     monkeypatch.setattr("gateway.run.os.getpid", lambda: 100)
-    monkeypatch.setattr("gateway.run.os.kill", lambda pid, sig: None)
     monkeypatch.setattr("time.sleep", lambda _: None)
     monkeypatch.setattr("tools.skills_sync.sync_skills", lambda quiet=True: None)
     monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: tmp_path)
@@ -286,10 +382,9 @@ async def test_start_gateway_replace_writes_takeover_marker_before_sigterm(
     monkeypatch.setattr("gateway.status.write_takeover_marker", record_write_marker)
     monkeypatch.setattr("gateway.status.terminate_pid", record_terminate)
     monkeypatch.setattr("gateway.run.os.getpid", lambda: 100)
-    # Simulate old process exiting on first check so we don't loop into force-kill
     monkeypatch.setattr(
-        "gateway.run.os.kill",
-        lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()),
+        "gateway.status._process_exists",
+        lambda pid: False,
     )
     monkeypatch.setattr("time.sleep", lambda _: None)
     monkeypatch.setattr("tools.skills_sync.sync_skills", lambda quiet=True: None)
