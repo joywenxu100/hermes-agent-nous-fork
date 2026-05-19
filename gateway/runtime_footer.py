@@ -38,13 +38,39 @@ def _home_relative_cwd(cwd: str) -> str:
     if not cwd:
         return ""
     try:
-        home = os.path.expanduser("~")
-        p = os.path.abspath(cwd)
-        if home and (p == home or p.startswith(home + os.sep)):
-            return "~" + p[len(home):]
-        return p
+        home = os.environ.get("HOME") or str(Path.home())
+        home_candidates = _path_candidates(home)
+        cwd_candidates = _path_candidates(cwd)
+        for candidate in cwd_candidates:
+            for home_candidate in home_candidates:
+                if candidate == home_candidate:
+                    return "~"
+                if candidate.startswith(home_candidate.rstrip("/") + "/"):
+                    return "~" + candidate[len(home_candidate.rstrip("/")):]
+        if cwd.startswith("/"):
+            return cwd.replace("\\", "/")
+        return os.path.abspath(cwd).replace("\\", "/")
     except Exception:
         return cwd
+
+
+def _path_candidates(path: str) -> list[str]:
+    values = [path]
+    try:
+        values.append(os.path.abspath(path))
+    except Exception:
+        pass
+
+    candidates: list[str] = []
+    for value in values:
+        normalized = value.replace("\\", "/")
+        if normalized:
+            candidates.append(normalized.rstrip("/") or "/")
+        if len(normalized) >= 3 and normalized[1:3] == ":/":
+            drive = normalized[0].lower()
+            rest = normalized[3:]
+            candidates.append(f"/mnt/{drive}/{rest}".rstrip("/") or f"/mnt/{drive}")
+    return list(dict.fromkeys(candidates))
 
 
 def _model_short(model: Optional[str]) -> str:

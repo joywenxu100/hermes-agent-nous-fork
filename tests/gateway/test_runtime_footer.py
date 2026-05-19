@@ -42,10 +42,22 @@ def test_home_relative_cwd_collapses_home(tmp_path, monkeypatch):
     assert result == "~/projects/hermes"
 
 
+def test_home_relative_cwd_normalizes_windows_slashes(monkeypatch):
+    monkeypatch.setenv("HOME", r"C:\Users\alice")
+    result = _home_relative_cwd(r"C:\Users\alice\projects\hermes")
+    assert result == "~/projects/hermes"
+
+
+def test_home_relative_cwd_matches_windows_home_to_wsl_cwd(monkeypatch):
+    monkeypatch.setenv("HOME", r"C:\Users\alice")
+    result = _home_relative_cwd("/mnt/c/Users/alice/projects/hermes")
+    assert result == "~/projects/hermes"
+
+
 def test_home_relative_cwd_leaves_abs_path_alone(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "other"))
     result = _home_relative_cwd(str(tmp_path / "outside" / "dir"))
-    assert result == str(tmp_path / "outside" / "dir")
+    assert result == str(tmp_path / "outside" / "dir").replace("\\", "/")
 
 
 def test_home_relative_cwd_empty_returns_empty():
