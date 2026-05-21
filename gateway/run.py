@@ -347,6 +347,31 @@ def _float_env(name: str, default: float) -> float:
         return float(default)
 
 
+def _build_stderr_handler(verbosity: int) -> logging.Handler:
+    """Build the optional stderr log handler used by gateway startup."""
+    from agent.redact import RedactingFormatter
+
+    stderr_level = {0: logging.WARNING, 1: logging.INFO}.get(verbosity, logging.DEBUG)
+    stream = sys.stderr
+    if hasattr(stream, "reconfigure"):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    handler = logging.StreamHandler(stream)
+    handler.setLevel(stderr_level)
+    handler.setFormatter(RedactingFormatter("%(levelname)s %(name)s: %(message)s"))
+    return handler
+
+
+def _gateway_draining_message(count: int) -> str:
+    """Return a readable draining message even if the i18n catalog is missing."""
+    message = t("gateway.draining", count=count)
+    if not message or message == "gateway.draining":
+        return f"Draining {count} active agent(s) before restart..."
+    return message
+
+
 def _is_fresh_gateway_interruption(
     value: Any,
     *,
@@ -2453,6 +2478,24 @@ class GatewayRunner:
         except Exception:
             pass
 
+    async def _runtime_status_heartbeat_watcher(self, interval: float = 60.0) -> None:
+        """Periodically refresh volatile runtime status fields."""
+        sleep_interval = max(1.0, float(interval))
+        while self._running:
+            try:
+                await asyncio.sleep(sleep_interval)
+                if not self._running:
+                    break
+                from gateway.status import write_runtime_status
+                write_runtime_status(
+                    restart_requested=self._restart_requested,
+                    active_agents=self._running_agent_count(),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Runtime status heartbeat failed: %s", exc)
+
     # ------------------------------------------------------------------
     # Per-platform circuit breaker (pause/resume) — used by the reconnect
     # watcher when a retryable failure recurs past a threshold, and by the
@@ -3999,6 +4042,10 @@ class GatewayRunner:
 
         self._running = True
         self._update_runtime_status("running")
+
+        heartbeat_task = asyncio.create_task(self._runtime_status_heartbeat_watcher())
+        self._background_tasks.add(heartbeat_task)
+        heartbeat_task.add_done_callback(self._background_tasks.discard)
         
         # Emit gateway:startup hook
         hook_count = len(self.hooks.loaded_hooks)
@@ -9670,7 +9717,7 @@ class GatewayRunner:
         if self._restart_requested or self._draining:
             count = self._running_agent_count()
             if count:
-                return t("gateway.draining", count=count)
+                return _gateway_draining_message(count)
             return EphemeralReply(t("gateway.restart.in_progress"))
 
         # Save the requester's routing info so the new gateway process can
@@ -9724,7 +9771,7 @@ class GatewayRunner:
         else:
             self.request_restart(detached=True, via_service=False)
         if active_agents:
-            return t("gateway.draining", count=active_agents)
+            return _gateway_draining_message(active_agents)
         return EphemeralReply(t("gateway.restart.restarting"))
 
     def _is_stale_restart_redelivery(self, event: MessageEvent) -> bool:
@@ -17811,9 +17858,9 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             # Wait up to 10 seconds for the old process to exit.
             # ``os.kill(pid, 0)`` on Windows is NOT a no-op — use the
             # handle-based existence check instead.
-            from gateway.status import _pid_exists
+            from gateway.status import _process_exists
             for _ in range(20):
-                if not _pid_exists(existing_pid):
+                if not _process_exists(existing_pid):
                     break  # Process is gone
                 time.sleep(0.5)
             else:
@@ -17915,16 +17962,11 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # verbosity=1    (-v):         INFO and above
     # verbosity=2+   (-vv/-vvv):   DEBUG
     if verbosity is not None:
-        from agent.redact import RedactingFormatter
-
-        _stderr_level = {0: logging.WARNING, 1: logging.INFO}.get(verbosity, logging.DEBUG)
-        _stderr_handler = logging.StreamHandler()
-        _stderr_handler.setLevel(_stderr_level)
-        _stderr_handler.setFormatter(RedactingFormatter('%(levelname)s %(name)s: %(message)s'))
+        _stderr_handler = _build_stderr_handler(verbosity)
         logging.getLogger().addHandler(_stderr_handler)
         # Lower root logger level if needed so DEBUG records can reach the handler
-        if _stderr_level < logging.getLogger().level:
-            logging.getLogger().setLevel(_stderr_level)
+        if _stderr_handler.level < logging.getLogger().level:
+            logging.getLogger().setLevel(_stderr_handler.level)
 
     runner = GatewayRunner(config)
     

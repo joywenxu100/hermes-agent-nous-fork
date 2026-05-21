@@ -11,6 +11,7 @@ that will be useful when we add named profiles (multiple agents running
 concurrently under distinct configurations).
 """
 
+import csv
 import hashlib
 import json
 import os
@@ -123,6 +124,43 @@ def get_process_start_time(pid: int) -> Optional[int]:
     return _get_process_start_time(pid)
 
 
+def _process_exists(pid: int) -> bool:
+    """Return True when the PID exists on the current platform."""
+    try:
+        target = str(int(pid))
+    except (TypeError, ValueError):
+        return False
+
+    if _IS_WINDOWS:
+        try:
+            result = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {target}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+        for row in csv.reader((result.stdout or "").splitlines()):
+            if len(row) >= 2 and row[1] == target:
+                return True
+        return False
+
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _read_process_cmdline(pid: int) -> Optional[str]:
     """Return the process command line as a space-separated string.
 
@@ -170,10 +208,13 @@ def _looks_like_gateway_process(pid: int) -> bool:
     if not cmdline:
         return False
 
+    cmdline = cmdline.replace("\\", "/").lower()
     patterns = (
         "hermes_cli.main gateway",
         "hermes_cli/main.py gateway",
         "hermes gateway",
+        "hermes.exe\" gateway",
+        "hermes.exe gateway",
         "hermes-gateway",
         "gateway/run.py",
     )
@@ -190,14 +231,43 @@ def _record_looks_like_gateway(record: dict[str, Any]) -> bool:
         return False
 
     # Normalize Windows backslashes so patterns match cross-platform.
-    cmdline = " ".join(str(part) for part in argv).replace("\\", "/")
+    cmdline = " ".join(str(part) for part in argv).replace("\\", "/").lower()
     patterns = (
         "hermes_cli.main gateway",
         "hermes_cli/main.py gateway",
         "hermes gateway",
+        "hermes.exe\" gateway",
+        "hermes.exe gateway",
         "gateway/run.py",
     )
     return any(pattern in cmdline for pattern in patterns)
+
+
+def _build_profile_identity() -> dict[str, str]:
+    """Return profile identity fields for runtime status records."""
+    hermes_home = get_hermes_home()
+    profile_id = (
+        os.getenv("HERMES_PROFILE_ID")
+        or os.getenv("HERMES_PROFILE")
+        or ""
+    ).strip()
+
+    if not profile_id:
+        try:
+            from hermes_cli.profiles import get_active_profile_name
+            profile_id = (get_active_profile_name() or "").strip()
+        except Exception:
+            profile_id = ""
+
+    if not profile_id:
+        profile_id = hermes_home.name if hermes_home.parent.name == "profiles" else "default"
+
+    profile_path = str(hermes_home)
+    return {
+        "profile_id": profile_id,
+        "profile_path": profile_path,
+        "hermes_home": profile_path,
+    }
 
 
 def _build_pid_record() -> dict:
@@ -206,6 +276,7 @@ def _build_pid_record() -> dict:
         "kind": _GATEWAY_KIND,
         "argv": list(sys.argv),
         "start_time": _get_process_start_time(os.getpid()),
+        **_build_profile_identity(),
     }
 
 
@@ -613,7 +684,7 @@ def acquire_scoped_lock(scope: str, identity: str, metadata: Optional[dict[str, 
 
         stale = existing_pid is None
         if not stale:
-            if not _pid_exists(existing_pid):
+            if not _process_exists(existing_pid):
                 stale = True
             else:
                 current_start = _get_process_start_time(existing_pid)
@@ -640,7 +711,7 @@ def acquire_scoped_lock(scope: str, identity: str, metadata: Optional[dict[str, 
                     if live_cmdline is not None or not _record_looks_like_gateway(existing):
                         stale = True
                 # Check if process is stopped (Ctrl+Z / SIGTSTP) — stopped
-                # processes still appear alive to _pid_exists but are not
+                # processes still appear alive to _process_exists but are not
                 # actually running. Treat them as stale so --replace works.
                 if not stale:
                     try:
@@ -947,7 +1018,7 @@ def get_running_pid(
         if pid is None:
             continue
 
-        if not _pid_exists(pid):
+        if not _process_exists(pid):
             continue
 
         recorded_start = record.get("start_time")

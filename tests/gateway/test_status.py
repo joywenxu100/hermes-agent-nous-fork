@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +20,18 @@ class TestGatewayPidState:
         assert payload["kind"] == "hermes-gateway"
         assert isinstance(payload["argv"], list)
         assert payload["argv"]
+
+    def test_write_pid_file_records_profile_identity(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setenv("HERMES_PROFILE", "fallback-profile")
+        monkeypatch.setenv("HERMES_PROFILE_ID", "worker-profile")
+
+        status.write_pid_file()
+
+        payload = json.loads((tmp_path / "gateway.pid").read_text())
+        assert payload["profile_id"] == "worker-profile"
+        assert payload["profile_path"] == str(tmp_path)
+        assert payload["hermes_home"] == str(tmp_path)
 
     def test_write_pid_file_is_atomic_against_concurrent_writers(self, tmp_path, monkeypatch):
         """Regression: two concurrent --replace invocations must not both win.
@@ -358,6 +371,90 @@ class TestGatewayRuntimeStatus:
         assert payload["platforms"]["discord"]["error_code"] is None
         assert payload["platforms"]["discord"]["error_message"] is None
 
+    def test_write_runtime_status_records_profile_identity(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("HERMES_PROFILE_ID", raising=False)
+        monkeypatch.setenv("HERMES_PROFILE", "runtime-profile")
+
+        status.write_runtime_status(gateway_state="running")
+
+        payload = status.read_runtime_status()
+        assert payload["profile_id"] == "runtime-profile"
+        assert payload["profile_path"] == str(tmp_path)
+        assert payload["hermes_home"] == str(tmp_path)
+
+    def test_posix_process_exists_uses_signal_zero(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(status, "_IS_WINDOWS", False)
+
+        def fake_kill(pid, sig):
+            calls.append((pid, sig))
+
+        monkeypatch.setattr(status.os, "kill", fake_kill)
+
+        assert status._process_exists(123) is True
+        assert calls == [(123, 0)]
+
+    def test_posix_process_exists_treats_lookup_error_as_gone(self, monkeypatch):
+        monkeypatch.setattr(status, "_IS_WINDOWS", False)
+
+        def fake_kill(pid, sig):
+            raise ProcessLookupError
+
+        monkeypatch.setattr(status.os, "kill", fake_kill)
+
+        assert status._process_exists(123) is False
+
+    def test_posix_process_exists_treats_permission_error_as_alive(self, monkeypatch):
+        monkeypatch.setattr(status, "_IS_WINDOWS", False)
+
+        def fake_kill(pid, sig):
+            raise PermissionError
+
+        monkeypatch.setattr(status.os, "kill", fake_kill)
+
+        assert status._process_exists(123) is True
+
+    def test_windows_process_exists_compares_pid_csv_column_strictly(self, monkeypatch):
+        monkeypatch.setattr(status, "_IS_WINDOWS", True)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=args[0],
+                returncode=0,
+                stdout='"python.exe","12345","Console","1","10,000 K"\n',
+                stderr="",
+            )
+
+        monkeypatch.setattr(status.subprocess, "run", fake_run)
+
+        assert status._process_exists(1) is False
+        assert status._process_exists(1234) is False
+        assert status._process_exists(12345) is True
+
+    def test_windows_process_exists_returns_false_on_tasklist_failure(self, monkeypatch):
+        monkeypatch.setattr(status, "_IS_WINDOWS", True)
+
+        def fake_run(*args, **kwargs):
+            raise OSError("tasklist missing")
+
+        monkeypatch.setattr(status.subprocess, "run", fake_run)
+
+        assert status._process_exists(12345) is False
+
+    def test_gateway_process_match_accepts_hermes_exe_gateway(self, monkeypatch):
+        monkeypatch.setattr(
+            status,
+            "_read_process_cmdline",
+            lambda pid: '"C:\\Program Files\\Hermes\\hermes.exe" gateway run',
+        )
+
+        assert status._looks_like_gateway_process(123) is True
+        assert status._record_looks_like_gateway({
+            "kind": "hermes-gateway",
+            "argv": ["C:\\Program Files\\Hermes\\hermes.exe", "gateway", "run"],
+        }) is True
+
 
 class TestTerminatePid:
     def test_force_uses_taskkill_on_windows(self, monkeypatch):
@@ -434,9 +531,8 @@ class TestScopedLocks:
             "kind": "hermes-gateway",
         }))
 
-        # Post-#21561 the liveness probe routes through
-        # ``gateway.status._pid_exists`` (psutil-first, safe on Windows).
-        monkeypatch.setattr(status, "_pid_exists", lambda pid: True)
+        # Stale lock detection routes through gateway.status._process_exists.
+        monkeypatch.setattr(status, "_process_exists", lambda pid: True)
         monkeypatch.setattr(status, "_get_process_start_time", lambda pid: 123)
 
         acquired, existing = status.acquire_scoped_lock("telegram-bot-token", "secret", metadata={"platform": "telegram"})
@@ -462,10 +558,9 @@ class TestScopedLocks:
             "argv": ["/Users/user/.hermes/hermes-agent/hermes_cli/main.py", "gateway", "run", "--replace"],
         }))
 
-        # Post-#21561 the liveness probe routes through
-        # ``gateway.status._pid_exists`` (psutil-first, safe on Windows),
+        # Stale lock detection routes through gateway.status._process_exists,
         # not ``os.kill``.
-        monkeypatch.setattr(status, "_pid_exists", lambda pid: True)
+        monkeypatch.setattr(status, "_process_exists", lambda pid: True)
         monkeypatch.setattr(status, "_get_process_start_time", lambda pid: None)
         monkeypatch.setattr(status, "_looks_like_gateway_process", lambda pid: False)
         # On macOS ``ps`` is available, so _read_process_cmdline returns the
@@ -498,7 +593,7 @@ class TestScopedLocks:
             "argv": ["hermes_cli/main.py", "gateway", "run"],
         }))
 
-        monkeypatch.setattr(status, "_pid_exists", lambda pid: True)
+        monkeypatch.setattr(status, "_process_exists", lambda pid: True)
         monkeypatch.setattr(status, "_get_process_start_time", lambda pid: None)
         # Windows: ps not available, so _read_process_cmdline returns None
         # and _looks_like_gateway_process returns False for every process.
@@ -522,7 +617,7 @@ class TestScopedLocks:
             "argv": ["/Users/user/.hermes/hermes-agent/hermes_cli/main.py", "gateway", "run", "--replace"],
         }))
 
-        monkeypatch.setattr(status, "_pid_exists", lambda pid: True)
+        monkeypatch.setattr(status, "_process_exists", lambda pid: True)
         monkeypatch.setattr(status, "_get_process_start_time", lambda pid: None)
         monkeypatch.setattr(status, "_looks_like_gateway_process", lambda pid: True)
 
@@ -541,8 +636,8 @@ class TestScopedLocks:
             "kind": "hermes-gateway",
         }))
 
-        # Post-#21561: simulate "PID gone" via _pid_exists returning False.
-        monkeypatch.setattr(status, "_pid_exists", lambda pid: False)
+        # Simulate "PID gone" via _process_exists returning False.
+        monkeypatch.setattr(status, "_process_exists", lambda pid: False)
 
         acquired, existing = status.acquire_scoped_lock("telegram-bot-token", "secret", metadata={"platform": "telegram"})
 
